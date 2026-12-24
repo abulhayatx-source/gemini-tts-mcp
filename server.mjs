@@ -521,4 +521,100 @@ function buildServer() {
     }
   );
 
- 
+  server.registerTool(
+    "burn_subtitles",
+    {
+      description: "Burn an SRT subtitle file in /tmp/media onto a video.",
+      inputSchema: { videoFile: z.string().min(1), srtFile: z.string().min(1) },
+    },
+    async ({ videoFile, srtFile }) => {
+      const outFile = `${crypto.randomUUID()}_sub.mp4`;
+      const srtEscaped = safeFile(MEDIA_DIR, srtFile).replace(/:/g, "\\:");
+      await execFileAsync(ffmpegPath, [
+        "-y", "-i", safeFile(MEDIA_DIR, videoFile), "-vf", `subtitles='${srtEscaped}'`,
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", path.join(MEDIA_DIR, outFile),
+      ]);
+      return { content: [{ type: "text", text: urlFor("media", outFile) }] };
+    }
+  );
+
+  server.registerTool(
+    "image_process",
+    {
+      description: "Resize or convert an image in /tmp/media.",
+      inputSchema: {
+        imageFile: z.string().min(1),
+        width: z.number().int().optional().default(1024),
+        format: z.enum(["png", "jpg", "webp"]).optional().default("jpg"),
+      },
+    },
+    async ({ imageFile, width, format }) => {
+      const outFile = `${crypto.randomUUID()}.${format}`;
+      await execFileAsync(ffmpegPath, ["-y", "-i", safeFile(MEDIA_DIR, imageFile), "-vf", `scale=${width}:-1`, path.join(MEDIA_DIR, outFile)]);
+      return { content: [{ type: "text", text: urlFor("media", outFile) }] };
+    }
+  );
+
+  server.registerTool(
+    "openmontage_plan",
+    {
+      description: "Generate an OpenMontage-compatible JSON production plan.",
+      inputSchema: {
+        topic: z.string().min(1),
+        targetLanguage: z.string().optional().default("bn"),
+        durationSec: z.number().int().min(10).max(900).optional().default(120),
+      },
+    },
+    async ({ topic, targetLanguage, durationSec }) => ({
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          engine: "OpenMontage",
+          repo: "https://github.com/OpenMontageInc/OpenMontage",
+          language: targetLanguage,
+          durationSec,
+          topic,
+          geminiVoices: DEFAULT_GEMINI_SPEAKER_VOICES,
+          cartesiaVoices: CARTESIA_VOICE_MAP,
+        }, null, 2),
+      }],
+    })
+  );
+
+  server.registerTool("list_voices", { description: "List Gemini TTS voices.", inputSchema: {} }, async () => ({
+    content: [{ type: "text", text: GEMINI_VOICES.join(", ") }],
+  }));
+
+  server.registerTool("list_media", { description: "List files in /tmp/media.", inputSchema: {} }, async () => {
+    const files = fs.readdirSync(MEDIA_DIR);
+    return { content: [{ type: "text", text: files.length ? files.map((f) => urlFor("media", f)).join("\n") : "Empty" }] };
+  });
+
+  server.registerTool(
+    "delete_media",
+    { description: "Delete a file in /tmp/media or 'all'.", inputSchema: { filename: z.string().min(1) } },
+    async ({ filename }) => {
+      if (filename === "all") {
+        for (const f of fs.readdirSync(MEDIA_DIR)) fs.unlinkSync(path.join(MEDIA_DIR, f));
+        return { content: [{ type: "text", text: "Cleared" }] };
+      }
+      fs.unlinkSync(safeFile(MEDIA_DIR, filename));
+      return { content: [{ type: "text", text: `Deleted ${filename}` }] };
+    }
+  );
+
+  return server;
+}
+
+app.post("/mcp", async (req, res) => {
+  const server = buildServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    transport.close();
+    server.close();
+  });
+  await server.connect(transport);
+  await transport.handleRequest(req, res, req.body);
+});
+
+app.listen(PORT, () => console.error(`MCP listening on ${PUBLIC_BASE_URL}/mcp`));
