@@ -27,6 +27,9 @@ const TTSFORFREE_API_KEY = process.env.TTSFORFREE_API_KEY || "";
 const TTSFORFREE_BASE_URL = (process.env.TTSFORFREE_BASE_URL || "https://api.ttsforfree.com").replace(/\/$/, "");
 const TTSFORFREE_DEFAULT_VOICE = process.env.TTSFORFREE_DEFAULT_VOICE || "";
 
+const OPENMONTAGE_API_URL = (process.env.OPENMONTAGE_API_URL || "").replace(/\/$/, "");
+const OPENMONTAGE_API_KEY = process.env.OPENMONTAGE_API_KEY || "";
+
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "";
 const REMOTE_VIDEO_WORKER_URL = (process.env.REMOTE_VIDEO_WORKER_URL || "").replace(/\/$/, "");
 const REMOTE_VIDEO_WORKER_SECRET = process.env.REMOTE_VIDEO_WORKER_SECRET || "";
@@ -133,6 +136,65 @@ async function saveManifest(projectId, manifest) {
   if (hasSupabaseStorage()) {
     try { await uploadBufferToSupabase(`manifests/${projectId}.json`, Buffer.from(payload, "utf8"), "application/json"); } catch {}
   }
+}
+
+function buildOpenMontageTimeline(projectId, manifest, options = {}) {
+  const sortedChunks = Object.entries(manifest.chunks || {})
+    .map(([idx, data]) => ({ index: Number(idx), ...data }))
+    .sort((a, b) => a.index - b.index);
+
+  const audioTrack = [];
+  const subtitleTrack = [];
+  const videoTrack = [];
+
+  for (const ch of sortedChunks) {
+    if (ch.audioUrl) audioTrack.push({ chunkIndex: ch.index, fileName: ch.audioFile, url: ch.audioUrl, role: "bangla_dub_voice" });
+    if (ch.srtUrl) subtitleTrack.push({ chunkIndex: ch.index, fileName: ch.srtFile, url: ch.srtUrl, language: "bn" });
+    if (ch.videoUrl) videoTrack.push({ chunkIndex: ch.index, fileName: ch.videoFile, url: ch.videoUrl });
+  }
+
+  return {
+    schema: "openmontage-timeline/v1",
+    projectId,
+    generatedAt: new Date().toISOString(),
+    sourceVideoUrl: options.sourceVideoUrl || null,
+    backgroundMusicUrl: options.backgroundMusicUrl || null,
+    logoBlur: options.logoBlur || null,
+    tracks: { video: videoTrack, audio: audioTrack, subtitles: subtitleTrack },
+    chunkCount: sortedChunks.length,
+  };
+}
+
+async function syncWithOpenMontage(timeline, { forwardToWorkerIfMissing = false } = {}) {
+  const objectKey = `openmontage/${timeline.projectId}_timeline.json`;
+  let manifestUrl = null;
+
+  if (hasSupabaseStorage()) {
+    try {
+      await uploadBufferToSupabase(objectKey, Buffer.from(JSON.stringify(timeline, null, 2), "utf8"), "application/json");
+      manifestUrl = supabasePublicUrl(objectKey);
+    } catch {}
+  }
+
+  if (OPENMONTAGE_API_URL) {
+    const headers = { "Content-Type": "application/json" };
+    if (OPENMONTAGE_API_KEY) headers.Authorization = `Bearer ${OPENMONTAGE_API_KEY}`;
+    const res = await fetch(`${OPENMONTAGE_API_URL}/projects/import`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ...timeline, manifestUrl }),
+    });
+    const bodyText = await res.text();
+    if (!res.ok) throw new Error(`OpenMontage API ${res.status}: ${bodyText}`);
+    return { mode: "remote_api", manifestUrl, response: bodyText };
+  }
+
+  if (forwardToWorkerIfMissing && REMOTE_VIDEO_WORKER_URL) {
+    const workerRes = await forwardToWorker("openmontage_export", { timeline, manifestUrl });
+    return { mode: "remote_worker_fallback", manifestUrl, response: workerRes };
+  }
+
+  return { mode: "supabase_manifest_only", manifestUrl };
 }
 
 function resolveGeminiVoice(speaker, customMap = {}, fallback = "Kore") {
@@ -322,9 +384,10 @@ app.use("/media", express.static(MEDIA_DIR));
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
-    version: "3.6.0",
+    version: "3.7.0",
     supabaseConfigured: hasSupabaseStorage(),
     remoteWorkerConfigured: Boolean(REMOTE_VIDEO_WORKER_URL),
+    openMontageConfigured: Boolean(OPENMONTAGE_API_URL),
     providers: {
       gemini: Boolean(process.env.GEMINI_API_KEY),
       cartesia: Boolean(CARTESIA_API_KEY),
@@ -341,7 +404,7 @@ app.use("/mcp", (req, res, next) => {
 });
 
 function buildServer() {
-  const server = new McpServer({ name: "bangla-dubbing-studio-mcp", version: "3.6.0" });
+  const server = new McpServer({ name: "bangla-dubbing-studio-mcp", version: "3.7.0" });
 
   server.registerTool("plan_long_video_chunks", {
     description: "Plan 1-2h video chunks.",
@@ -355,7 +418,7 @@ function buildServer() {
   });
 
   server.registerTool("dub_long_video_chunk", {
-    description: "Generate multi-speaker Bangla audio (-16 LUFS) + SRT + Supabase manifest. Cleans up temp files automatically.",
+    description: "Generate multi-speaker Bangla audio (-16 LUFS) + SRT + Supabase manifest.",
     inputSchema: {
       projectId: z.string().min(1),
       chunkIndex: z.number().int().min(0),
@@ -481,6 +544,22 @@ function buildServer() {
     return { content: [{ type: "text", text: JSON.stringify({ file: outFile, url: await publishMediaFile(outFile, { cleanupLocal: true }) }, null, 2) }] };
   });
 
+  server.registerTool("export_openmontage_timeline", {
+    description: "Build an OpenMontage timeline JSON from project chunks, save to Supabase, and sync to OPENMONTAGE_API_URL or remote worker.",
+    inputSchema: {
+      projectId: z.string().min(1),
+      sourceVideoUrl: z.string().url().optional(),
+      backgroundMusicUrl: z.string().url().optional(),
+      logoBlur: z.object({ x: z.number().int().min(0), y: z.number().int().min(0), w: z.number().int().min(1), h: z.number().int().min(1) }).optional(),
+      forwardToWorkerIfMissing: z.boolean().optional().default(false),
+    },
+  }, async ({ projectId, sourceVideoUrl, backgroundMusicUrl, logoBlur, forwardToWorkerIfMissing }) => {
+    const manifest = await loadManifest(projectId);
+    const timeline = buildOpenMontageTimeline(projectId, manifest, { sourceVideoUrl, backgroundMusicUrl, logoBlur });
+    const syncResult = await syncWithOpenMontage(timeline, { forwardToWorkerIfMissing });
+    return { content: [{ type: "text", text: JSON.stringify({ ok: true, syncResult, timeline }, null, 2) }] };
+  });
+
   server.registerTool("notify_webhook", {
     description: "Send final media URL and summary to WEBHOOK_URL.",
     inputSchema: { title: z.string().min(1), url: z.string().url(), notes: z.string().optional().default("") },
@@ -505,4 +584,4 @@ app.post("/mcp", async (req, res) => {
   await transport.handleRequest(req, res, req.body);
 });
 
-app.listen(PORT, () => console.error(`MCP v3.6.0 listening on ${PUBLIC_BASE_URL}/mcp`));
+app.listen(PORT, () => console.error(`MCP v3.7.0 listening on ${PUBLIC_BASE_URL}/mcp`));
