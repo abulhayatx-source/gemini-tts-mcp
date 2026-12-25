@@ -24,6 +24,10 @@ const SPEKO_API_KEY = process.env.SPEKO_API_KEY;
 const SPEKO_ROUTER_URL = (process.env.SPEKO_ROUTER_URL || "https://router.speko.com").replace(/\/$/, "");
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "";
 
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || "bangla-dub-vault";
+
 let CARTESIA_VOICE_MAP = {};
 try {
   if (process.env.CARTESIA_VOICE_MAP_JSON) {
@@ -50,59 +54,50 @@ const DEFAULT_GEMINI_VOICES = {
   commanders: "Puck",
 };
 
-let s3Client = null;
-let s3Mods = null;
-const R2_BUCKET = process.env.R2_BUCKET || "";
-const R2_PUBLIC_BASE_URL = (process.env.R2_PUBLIC_BASE_URL || "").replace(/\/$/, "");
+function hasSupabaseStorage() {
+  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY && SUPABASE_BUCKET);
+}
 
-if (
-  R2_BUCKET &&
-  process.env.R2_ENDPOINT &&
-  process.env.R2_ACCESS_KEY_ID &&
-  process.env.R2_SECRET_ACCESS_KEY
-) {
-  try {
-    s3Mods = await import("@aws-sdk/client-s3");
-    s3Client = new s3Mods.S3Client({
-      region: "auto",
-      endpoint: process.env.R2_ENDPOINT,
-      credentials: {
-        accessKeyId: process.env.R2_ACCESS_KEY_ID,
-        secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-      },
-    });
-  } catch {
-    s3Client = null;
+function supabasePublicUrl(objectKey) {
+  return `${SUPABASE_URL}/storage/v1/object/public/${SUPABASE_BUCKET}/${objectKey}`;
+}
+
+function guessContentType(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  if (ext === ".mp4") return "video/mp4";
+  if (ext === ".mp3") return "audio/mpeg";
+  if (ext === ".wav") return "audio/wav";
+  if (ext === ".srt") return "application/x-subrip";
+  if (ext === ".json") return "application/json";
+  return "application/octet-stream";
+}
+
+async function uploadBufferToSupabase(objectKey, buffer, contentType) {
+  const endpoint = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${objectKey}`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      "Content-Type": contentType,
+      "x-upsert": "true",
+    },
+    body: buffer,
+  });
+  if (!res.ok) {
+    throw new Error(`Supabase upload failed (${res.status}): ${await res.text()}`);
   }
 }
 
 async function publishMediaFile(fileName) {
   const localUrl = `${PUBLIC_BASE_URL}/media/${fileName}`;
-  if (!s3Client || !s3Mods || !R2_BUCKET) return localUrl;
+  if (!hasSupabaseStorage()) return localUrl;
 
   try {
-    const filePath = path.join(MEDIA_DIR, fileName);
-    const ext = path.extname(fileName).toLowerCase();
-    const contentType =
-      ext === ".mp4"
-        ? "video/mp4"
-        : ext === ".mp3"
-          ? "audio/mpeg"
-          : ext === ".wav"
-            ? "audio/wav"
-            : ext === ".srt"
-              ? "application/x-subrip"
-              : "application/octet-stream";
-
-    await s3Client.send(
-      new s3Mods.PutObjectCommand({
-        Bucket: R2_BUCKET,
-        Key: `dubbing/${fileName}`,
-        Body: fs.readFileSync(filePath),
-        ContentType: contentType,
-      })
-    );
-    return R2_PUBLIC_BASE_URL ? `${R2_PUBLIC_BASE_URL}/dubbing/${fileName}` : localUrl;
+    const objectKey = `dubbing/${fileName}`;
+    const buf = fs.readFileSync(path.join(MEDIA_DIR, fileName));
+    await uploadBufferToSupabase(objectKey, buf, guessContentType(fileName));
+    return supabasePublicUrl(objectKey);
   } catch {
     return localUrl;
   }
@@ -110,16 +105,19 @@ async function publishMediaFile(fileName) {
 
 async function loadManifestR2(projectId) {
   const localPath = path.join(JOBS_DIR, `${projectId}_manifest.json`);
-  if (s3Client && s3Mods && R2_BUCKET) {
+  const objectKey = `manifests/${projectId}.json`;
+
+  if (hasSupabaseStorage()) {
     try {
-      const obj = await s3Client.send(
-        new s3Mods.GetObjectCommand({ Bucket: R2_BUCKET, Key: `manifests/${projectId}.json` })
-      );
-      const bodyStr = await obj.Body.transformToString();
-      fs.writeFileSync(localPath, bodyStr, "utf8");
-      return JSON.parse(bodyStr);
+      const res = await fetch(supabasePublicUrl(objectKey), { cache: "no-store" });
+      if (res.ok) {
+        const text = await res.text();
+        fs.writeFileSync(localPath, text, "utf8");
+        return JSON.parse(text);
+      }
     } catch {}
   }
+
   if (fs.existsSync(localPath)) return JSON.parse(fs.readFileSync(localPath, "utf8"));
   return { projectId, chunks: {}, updatedAt: new Date().toISOString() };
 }
@@ -130,16 +128,9 @@ async function saveManifestR2(projectId, manifest) {
   const payload = JSON.stringify(manifest, null, 2);
   fs.writeFileSync(localPath, payload, "utf8");
 
-  if (s3Client && s3Mods && R2_BUCKET) {
+  if (hasSupabaseStorage()) {
     try {
-      await s3Client.send(
-        new s3Mods.PutObjectCommand({
-          Bucket: R2_BUCKET,
-          Key: `manifests/${projectId}.json`,
-          Body: payload,
-          ContentType: "application/json",
-        })
-      );
+      await uploadBufferToSupabase(`manifests/${projectId}.json`, Buffer.from(payload, "utf8"), "application/json");
     } catch {}
   }
 }
@@ -160,12 +151,6 @@ function resolveCartesiaVoice(speaker, explicitId, customMap = {}) {
   for (const [k, v] of Object.entries(customMap)) if (k.toLowerCase() === key && v) return v;
   for (const [k, v] of Object.entries(CARTESIA_VOICE_MAP)) if (key.includes(k) && v) return v;
   return null;
-}
-
-async function downloadToFile(url, destPath) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Download failed: ${res.status}`);
-  fs.writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
 }
 
 async function saveAudioAsValidWav(base64Data, mimeType, outBaseName) {
@@ -379,7 +364,7 @@ function buildServer() {
   server.registerTool(
     "dub_long_video_chunk",
     {
-      description: "Dub one chunk with multi-speaker voices, normalize -16 LUFS, build SRT, and save R2 manifest.",
+      description: "Dub one chunk with multi-speaker voices, normalize -16 LUFS, build SRT, and save Supabase manifest.",
       inputSchema: {
         projectId: z.string().min(1),
         chunkIndex: z.number().int().min(0),
@@ -454,7 +439,7 @@ function buildServer() {
   server.registerTool(
     "long_video_status",
     {
-      description: "Check completed and missing chunks from R2/local manifest.",
+      description: "Check completed and missing chunks from Supabase/local manifest.",
       inputSchema: { projectId: z.string().min(1), totalChunks: z.number().int().min(1) },
     },
     async ({ projectId, totalChunks }) => {
