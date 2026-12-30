@@ -33,7 +33,40 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
 fs.mkdirSync(JOBS_DIR, { recursive: true });
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const GEMINI_VOICES = ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"];
+
+const GEMINI_VOICES = [
+  "Achernar",
+  "Achird",
+  "Algenib",
+  "Algieba",
+  "Alnilam",
+  "Aoede",
+  "Autonoe",
+  "Callirrhoe",
+  "Charon",
+  "Despina",
+  "Enceladus",
+  "Erinome",
+  "Fenrir",
+  "Gacrux",
+  "Iapetus",
+  "Kore",
+  "Laomedeia",
+  "Leda",
+  "Orus",
+  "Pulcherrima",
+  "Puck",
+  "Rasalgethi",
+  "Sadachbia",
+  "Sadaltager",
+  "Schedar",
+  "Sulafat",
+  "Umbriel",
+  "Vindemiatrix",
+  "Zephyr",
+  "Zubenelgenubi",
+];
+
 const DEFAULT_GEMINI_VOICES = {
   narrator: "Charon",
   shah: "Fenrir",
@@ -97,17 +130,6 @@ async function publishMediaFile(fileName, { cleanupLocal = false } = {}) {
   } catch {
     return localUrl;
   }
-}
-
-async function fetchToLocal(inputFileOrUrl, fallbackExt = ".mp4") {
-  if (/^https?:\/\//i.test(inputFileOrUrl)) {
-    const res = await fetch(inputFileOrUrl);
-    if (!res.ok) throw new Error(`Download failed (${res.status}): ${inputFileOrUrl}`);
-    const outPath = path.join(MEDIA_DIR, `dl_${crypto.randomUUID()}${fallbackExt}`);
-    fs.writeFileSync(outPath, Buffer.from(await res.arrayBuffer()));
-    return { path: outPath, temp: true };
-  }
-  return { path: safeFile(MEDIA_DIR, inputFileOrUrl), temp: false };
 }
 
 async function loadManifest(projectId) {
@@ -221,12 +243,12 @@ async function syncWithOpenMontage(timeline, { forwardToWorkerIfMissing = false 
 function resolveGeminiVoice(speaker, customMap = {}, fallback = "Kore") {
   const key = (speaker || "").trim().toLowerCase();
   for (const [k, v] of Object.entries(customMap)) {
-    if (k.toLowerCase() === key && v) return v;
+    if (k.toLowerCase() === key && v && GEMINI_VOICES.includes(v)) return v;
   }
   for (const [k, v] of Object.entries(DEFAULT_GEMINI_VOICES)) {
-    if (key.includes(k)) return v;
+    if (key.includes(k) && GEMINI_VOICES.includes(v)) return v;
   }
-  return fallback;
+  return GEMINI_VOICES.includes(fallback) ? fallback : "Kore";
 }
 
 async function saveAudioAsValidWav(base64Data, mimeType, outBaseName) {
@@ -275,7 +297,8 @@ async function generateGeminiAudio(text, voiceName) {
 }
 
 async function synthLineWithGemini(line, gMap) {
-  const voiceName = line.voiceName || resolveGeminiVoice(line.speaker, gMap);
+  const candidate = line.voiceName || resolveGeminiVoice(line.speaker, gMap);
+  const voiceName = GEMINI_VOICES.includes(candidate) ? candidate : "Kore";
   return generateGeminiAudio(line.text, voiceName);
 }
 
@@ -315,13 +338,14 @@ app.use("/media", express.static(MEDIA_DIR));
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
-    version: "3.8.0-gemini-only",
+    version: "3.9.0-gemini-all-voices",
     supabaseConfigured: hasSupabaseStorage(),
     remoteWorkerConfigured: Boolean(REMOTE_VIDEO_WORKER_URL),
     openMontageConfigured: Boolean(OPENMONTAGE_API_URL),
     providers: {
       gemini: Boolean(process.env.GEMINI_API_KEY),
     },
+    voiceCount: GEMINI_VOICES.length,
     voices: GEMINI_VOICES,
   });
 });
@@ -335,7 +359,7 @@ app.use("/mcp", (req, res, next) => {
 });
 
 function buildServer() {
-  const server = new McpServer({ name: "bangla-dubbing-studio-mcp", version: "3.8.0" });
+  const server = new McpServer({ name: "bangla-dubbing-studio-mcp", version: "3.9.0" });
 
   server.registerTool(
     "plan_long_video_chunks",
@@ -526,5 +550,5 @@ app.post("/mcp", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`MCP server listening on :${PORT} (gemini-only)`);
+  console.log(`MCP server listening on :${PORT} (gemini-all-voices)`);
 });
